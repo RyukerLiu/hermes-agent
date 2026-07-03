@@ -1756,6 +1756,65 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 _AGENT_PENDING_SENTINEL = object()
 
 
+def _openai_codex_credentials_exist() -> bool:
+    """Return True when Hermes has any persisted OpenAI Codex credential.
+
+    This intentionally checks for credential presence, not current usability.
+    Exhausted/rate-limited pool entries still count as credentials; user-facing
+    remediation should not tell the user to re-authenticate in that state.
+    """
+    try:
+        from hermes_cli.auth import get_provider_auth_state, read_credential_pool
+
+        pool_entries = read_credential_pool("openai-codex")
+        if isinstance(pool_entries, list) and len(pool_entries) > 0:
+            return True
+
+        state = get_provider_auth_state("openai-codex")
+        if isinstance(state, dict):
+            token_keys = ("access_token", "refresh_token", "id_token", "api_key")
+            return any(bool(state.get(key)) for key in token_keys)
+    except Exception:
+        return False
+    return False
+
+
+def _looks_like_codex_quota_or_exhaustion(exc: Exception) -> bool:
+    text = str(exc).lower()
+    if not text:
+        return False
+    codexish = (
+        "codex" in text
+        or "chatgpt" in text
+        or "openai-codex" in text
+    )
+    if not codexish:
+        return False
+    quotaish = (
+        "quota" in text
+        or "usage limit" in text
+        or "rate limit" in text
+        or "rate-limit" in text
+        or "429" in text
+        or "exhausted" in text
+        or "all exhausted" in text
+        or "no available entries" in text
+    )
+    # Some quota-exhausted pool paths collapse into this misleading auth copy.
+    misleading_missing_creds = "no codex credentials stored" in text
+    return quotaish or misleading_missing_creds
+
+
+def _format_provider_resolution_failure(exc: Exception) -> str:
+    if _openai_codex_credentials_exist() and _looks_like_codex_quota_or_exhaustion(exc):
+        return (
+            "⚠️ Codex quota appears exhausted or temporarily unavailable.\n"
+            "Auth credentials exist, so do not re-authenticate yet.\n"
+            "Check `/token` or Codex `/status` for reset time."
+        )
+    return f"⚠️ Provider authentication failed: {exc}"
+
+
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
 
@@ -17268,7 +17327,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
             except Exception as exc:
                 return {
-                    "final_response": f"⚠️ Provider authentication failed: {exc}",
+                    "final_response": _format_provider_resolution_failure(exc),
                     "messages": [],
                     "api_calls": 0,
                     "tools": [],
