@@ -509,6 +509,38 @@ def _iter_plugin_command_entries() -> list[tuple[str, str, str]]:
     return entries
 
 
+def _iter_quick_command_entries() -> list[tuple[str, str]]:
+    """Yield configured gateway quick commands for command-palette surfacing.
+
+    Quick commands are user-defined slash commands in ``config.yaml`` that
+    bypass the agent loop (for example ``/token``). They are handled by the
+    gateway router directly, but historically were omitted from Telegram's
+    ``setMyCommands`` menu because that menu was built only from
+    ``COMMAND_REGISTRY`` plus plugin/skill commands.
+    """
+    try:
+        from hermes_cli.config import read_raw_config
+        cfg = read_raw_config()
+    except Exception:
+        return []
+
+    quick_commands = cfg.get("quick_commands") if isinstance(cfg, dict) else None
+    if not isinstance(quick_commands, dict):
+        return []
+
+    entries: list[tuple[str, str]] = []
+    for name, meta in sorted(quick_commands.items()):
+        if not isinstance(name, str):
+            continue
+        description = "Run quick command"
+        if isinstance(meta, dict):
+            raw_desc = meta.get("description") or meta.get("desc")
+            if isinstance(raw_desc, str) and raw_desc.strip():
+                description = raw_desc.strip()
+        entries.append((name, description))
+    return entries
+
+
 def telegram_bot_commands() -> list[tuple[str, str]]:
     """Return (command_name, description) pairs for Telegram setMyCommands.
 
@@ -895,9 +927,10 @@ def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str
     """Return Telegram menu commands capped to the Bot API limit.
 
     Priority order (higher priority = never bumped by overflow):
-      1. Core CommandDef commands (always included)
-      2. Plugin slash commands (take precedence over skills)
-      3. Built-in skill commands (fill remaining slots, alphabetical)
+      1. User quick_commands from config.yaml (top of Telegram picker)
+      2. Core CommandDef commands (always included)
+      3. Plugin slash commands (take precedence over skills)
+      4. Built-in skill commands (fill remaining slots, alphabetical)
 
     Skills are the only tier that gets trimmed when the cap is hit.
     User-installed hub skills are excluded — accessible via /skills.
@@ -910,7 +943,24 @@ def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str
     """
     core_commands = _prioritize_telegram_menu_commands(list(telegram_bot_commands()))
     reserved_names = {n for n, _ in core_commands}
-    all_commands = list(core_commands)
+
+    quick_pairs: list[tuple[str, str]] = []
+    for raw_name, raw_desc in _iter_quick_command_entries():
+        tg_name = _sanitize_telegram_name(raw_name)
+        if not tg_name:
+            continue
+        desc = raw_desc if len(raw_desc) <= 40 else raw_desc[:37] + "..."
+        quick_pairs.append((tg_name, desc))
+    # Reserve core command names while clamping quick commands, but render quick
+    # commands first so user-defined commands like /token are visible in the
+    # narrow Telegram picker instead of being buried below /topic.
+    quick_pairs = _clamp_command_names(quick_pairs, reserved_names)
+    max_quick_slots = max(0, max_commands - len(core_commands))
+    quick_pairs = quick_pairs[:max_quick_slots]
+
+    all_commands = list(quick_pairs)
+    all_commands.extend(core_commands)
+    reserved_names.update(n for n, _ in quick_pairs)
     hidden_core_count = max(0, len(all_commands) - max_commands)
 
     remaining_slots = max(0, max_commands - len(all_commands))

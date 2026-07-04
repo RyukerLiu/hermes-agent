@@ -1297,6 +1297,44 @@ class TestTelegramMenuCommands:
         )
 
         assert telegram_menu_max_commands() == 60
+    def test_includes_configured_quick_commands_before_skills(self, tmp_path, monkeypatch):
+        """Configured quick commands should be visible in Telegram's / menu."""
+        from unittest.mock import patch
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "config.yaml").write_text(
+            "quick_commands:\n"
+            "  token:\n"
+            "    type: exec\n"
+            "    command: python3 /tmp/token.py\n"
+            "    description: Codex quota posture\n",
+            encoding="utf-8",
+        )
+
+        fake_skills_dir = str(tmp_path / "skills")
+        fake_cmds = {
+            f"/overflow-skill-{i}": {
+                "name": f"overflow-skill-{i}",
+                "description": "Overflow skill",
+                "skill_md_path": f"{fake_skills_dir}/overflow-skill-{i}/SKILL.md",
+                "skill_dir": f"{fake_skills_dir}/overflow-skill-{i}",
+            }
+            for i in range(150)
+        }
+        with (
+            patch("agent.skill_commands.get_skill_commands", return_value=fake_cmds),
+            patch("tools.skills_tool.SKILLS_DIR", tmp_path / "skills"),
+        ):
+            (tmp_path / "skills").mkdir(exist_ok=True)
+            menu, hidden = telegram_menu_commands(max_commands=100)
+
+        menu_names = {name for name, _ in menu}
+        menu_desc = dict(menu)
+        menu_order = [name for name, _ in menu]
+        assert "token" in menu_names
+        assert menu_desc["token"] == "Codex quota posture"
+        assert menu_order.index("token") < menu_order.index("topic")
+        assert hidden > 0
 
     def test_includes_plugin_commands_via_lazy_discovery(self, tmp_path, monkeypatch):
         """Telegram menu generation should discover plugin slash commands on first access."""
